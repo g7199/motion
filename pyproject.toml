@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orthose2"
+version = "1.0.0"
+description = "Orthogonal SE(2) Spectral Decomposition and Equivariant Adaptation for Controllable Human Motion Generation"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "open-clip-torch>=2.24.0",
+    "ftfy",
+    "regex",
+    "tqdm",
+]
+
+[tool.setuptools.packages.find]
+include = ["orthose2*"]
+
+[tool.setuptools.package-data]
+orthose2 = ["stage1_stats.json", "data/calibration_cuts.json"]
