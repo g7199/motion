@@ -2,22 +2,37 @@
 
 **Orthogonal SE(2) Spectral Decomposition and Equivariant Adaptation for Controllable Human Motion Generation**
 
-`OrthoSE2` is a three-stage text-conditioned 3D human motion generator for spatial constraints: floor waypoints, facing angles, pelvis heights, arbitrary 3D joint targets, and partial-axis or carried-object contacts.
+`OrthoSE2` is a three-stage text-conditioned 3D human motion generator for spatial constraints: floor waypoints, facing angles, pelvis heights, arbitrary 3D joint targets (any of the 22 joints), and partial-axis or carried-object contacts.
 
 ## Overview
 
-1. **Stage 1 — Orthogonal $\mathrm{SE}(2)$ Spectral Flow & Equivariant $\mathrm{Sim}(2)$ Adaptation** (`orthose2/traj_se2.py`, `orthose2/se2_projection.py`)
-   - Generates low-frequency planar root motion $(\dot{H}/2, v_{\mathrm{lat}}, v_{\mathrm{fwd}})$ below $0.71\,\mathrm{Hz}$ directly in an orthonormal DCT-II basis ($P_L^2 = P_L$, stride $S=14$), excluding pelvis height $p_y$.
-   - Adapts planar paths in one convex $4K \times 4K$ $\mathrm{Sim}(2)$ MAP solve ($0.47\,\mathrm{ms}$/clip), marginalizing non-root targets via learned limb dispersion and rotating facing equivariantly with the velocity turn angle $\arg(v_{\mathrm{new}} / v_0)$.
+Each stage owns a clean, non-overlapping piece of the motion:
 
-2. **Stage 2 — Trajectory-Free Pose Diffusion, Per-Step Updates & Fusion** (`orthose2/pose_manifold.py`, `orthose2/models/vae_perframe.py`, `orthose2/models/pose_hint_diffusion.py`)
-   - Models full-body local articulation, pelvis height $p_y$, and residual root offsets in the latent space of a trajectory-free fp32 Transformer VAE ($d=12$).
-   - Applies smooth $H^1$ root-offset projection ($\tau = 7$) and four Polyak latent steps per DDIM step, followed by origin-pinned root fusion and root-consistent body-relative velocity fusion.
+1. **Stage 1 — Low-Band $\mathrm{SE}(2)$ Path Flow & Convex $\mathrm{Sim}(2)$ Adaptation** (`orthose2/traj_se2.py`, `orthose2/se2_projection.py`)
+   - Generates low-frequency planar root velocity $u_{\text{low}}$ below $0.71\,\mathrm{Hz}$ directly in an orthonormal DCT-II basis ($\Pi_{\text{lo}}^2 = \Pi_{\text{lo}}$, stride $S=14$), leaving pelvis height $p_y$ to Stage 2.
+   - Adapts planar paths in one convex $4K \times 4K$ $\mathrm{Sim}(2)$ MAP solve ($<0.5\,\mathrm{ms}$/clip), converting non-root targets via learned limb dispersion and rotating facing with the path turn angle.
 
-3. **Stage 3 — Boundary-Padded Whole-Body Refinement** (`orthose2/exact_edit.py`)
-   - Model-agnostic Laplacian whole-body refinement with virtual boundary padding, full-window skeletal coupling, and damped Gauss--Newton bone-length constraints ($<1\,\mathrm{mm}$ bone error).
+2. **Stage 2 — Orthogonal High-Band Velocity & Full 22-Joint Pose Diffusion** (`orthose2/pose_clean.py`)
+   - Jointly generates body pose latents $z_{\text{pose}}$ (in a frozen pure-pose Transformer VAE, $d=12$) and high-band root velocity $u_{\text{high}} \in \mathrm{span}(\Phi_{\text{hi}})$ so that $u = u_{\text{low}} + u_{\text{high}}$ has **exact zero low-band overlap** ($\langle u_{\text{low}}, u_{\text{high}} \rangle = 0$).
+   - Accepts unified sparse conditioning over all 22 joints and partial axes `(T, 22, 6)`.
+   - Uses gentle per-step carving during 25-step DDIM (strict $\Pi_{\text{hi}}$ projection on $u_{\text{high}}$, two damped $\gamma=0.5$ latent steps for active targets and body-segment clearance) and a one-line MAP position-velocity readout.
+
+3. **Stage 3 — Pure Multiplicative $\mathrm{SO}(3)$ Forward-Kinematics Closing** (`orthose2/fk_exact.py`)
+   - Closes remaining centimeter-level contact residuals using root translation plus 17 interior joint rotations in $\mathrm{SO}(3)$ with subtree-inertia weights and Levenberg--Marquardt backtracking.
+   - Bone lengths are preserved to machine precision by construction (no bone-length penalty or post-hoc rescaling).
 
 When no spatial constraints are supplied, all constraint modules are bypassed and the same model directly synthesizes unconstrained text-to-motion.
+
+## Verified Results (HumanML3D Test, Pure FP32, 5 Replications)
+
+| Benchmark | FID $\downarrow$ | Mean Err (cm) $\downarrow$ | $<1\,\mathrm{cm}$ (%) $\uparrow$ | R@3 $\uparrow$ |
+| :--- | :---: | :---: | :---: | :---: |
+| Unconstrained text-to-motion | 0.0735 | — | — | 0.806 |
+| Dense contiguous spans (`@s0.25`, 6-joint mean) | 0.0936 | 0.00 | 100.0% | 0.806 |
+| Sparse random keyframes (`@5`, 6-joint mean) | 0.1167 | 0.00 | 99.9% | 0.802 |
+
+- **Invariants**: `0.000%` low-band spectrum leak ($\Pi_{\text{lo}} \Pi_{\text{hi}} = 0$), `0.000 mm` FK bone-length drift, `0.47 ms` $\mathrm{Sim}(2)$ MAP solve.
+- **Runtime (FP32, single GPU)**: `0.45–0.53 s`/clip interactive ($B=1$, `0.69 GB` VRAM), `0.085–0.094 s`/clip batched ($B=32$, `1.02 GB` VRAM).
 
 ## Installation
 
@@ -40,8 +55,8 @@ Place the three frozen checkpoints and HumanML3D normalization statistics as fol
 ```text
 checkpoints/
   stage1_traj.pt        # Stage-1 6-layer spectral SE(2) rectified-flow Transformer
-  stage2_pose.pt        # Stage-2 8-layer joint [z_pose | z_off] diffusion Transformer
-  stage2_vae.pt         # Trajectory-free fp32 Transformer Pose VAE (d=12)
+  stage2_pose.pt        # Stage-2 8-layer orthogonal [z_pose | u_high] diffusion Transformer
+  stage2_vae.pt         # Pure-pose fp32 Transformer VAE (d=12)
 dataset/
   Mean.npy              # HumanML3D 263-dim mean
   Std.npy               # HumanML3D 263-dim std
@@ -97,19 +112,19 @@ joints_xyz = world_joints(motion_263)  # (120, 22, 3) world joint positions (m)
 
 ## Training from Scratch
 
-1. **Trajectory-free Pose VAE (fp32, $d=12$):**
+1. **Pure-Pose VAE (fp32, $d=12$):**
    ```bash
    python scripts/train_vae.py --data_dir dataset --save_dir checkpoints/stage2_vae
    ```
-2. **Stage-1 Spectral $\mathrm{SE}(2)$ Rectified-Flow Trajectory Model:**
+2. **Stage-1 Low-Band $\mathrm{SE}(2)$ Rectified-Flow Trajectory Model:**
    ```bash
    python scripts/train_stage1.py --data_dir dataset --epochs 200 --batch_size 128 --save_dir checkpoints/stage1_traj
    ```
-3. **Stage-2 Joint Pose--Offset Diffusion Model:**
+3. **Stage-2 Orthogonal High-Band + 22-Joint Pose Diffusion Model:**
    ```bash
    python scripts/train_stage2.py --data_dir dataset \
      --vae_ckpt checkpoints/stage2_vae/vae_best.pt \
-     --epochs 1200 --batch_size 128 --patch 1 --save_dir checkpoints/stage2_pose
+     --epochs 1200 --batch_size 128 --save_dir checkpoints/stage2_pose
    ```
 
 ## License

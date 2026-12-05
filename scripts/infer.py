@@ -56,8 +56,9 @@ def main():
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--traj_guidance", type=float, default=3.0)
     ap.add_argument("--pose_guidance", type=float, default=4.0)
-    ap.add_argument("--ddim_steps", type=int, default=50)
-    ap.add_argument("--no_stage3", action="store_true", help="Skip Stage-3 Laplacian refinement.")
+    ap.add_argument("--high_band_guidance", type=float, default=2.0)
+    ap.add_argument("--ddim_steps", type=int, default=25)
+    ap.add_argument("--no_stage3", action="store_true", help="Skip Stage-3 SO(3) FK closing.")
     ap.add_argument("--out", type=str, default="output.npz", help="Output .npz path.")
     args = ap.parse_args()
 
@@ -92,6 +93,7 @@ def main():
         device=args.device,
         traj_guidance=args.traj_guidance,
         pose_guidance=args.pose_guidance,
+        high_band_guidance=args.high_band_guidance,
         ddim_steps=args.ddim_steps,
     )
     res = pipe.generate_one(

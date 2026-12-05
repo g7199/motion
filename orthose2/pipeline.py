@@ -19,24 +19,24 @@ Example:
     motion_263 = res["post"]            # (120, 263) HumanML3D features
     joints_xyz = world_joints(motion_263)  # (120, 22, 3) world positions (meters)
 """
-import os
 import types
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
-from orthose2 import method as M_
-from orthose2 import pose_manifold, se2_projection
+from orthose2 import fk_exact, method as M_, pose_clean, pose_manifold, se2_projection, traj_se2
 from orthose2.common import load_vae
+from orthose2.models import body_edit as _be
 from orthose2.models.clip_encoder import CLIPTextEncoder
 from orthose2.models.pose_hint_diffusion import PoseHintDiffusion
 from orthose2.traj_se2 import TrajSE2Model
 
 
-# Default Wiener variance-ratio fusion weights fitted on HumanML3D train split
+# Default MAP position-velocity readout weight fitted on HumanML3D train split
+DEFAULT_DECODE_LAM = 0.13
+# Legacy Stage-2 checkpoint fallback weights
 DEFAULT_ROOT_LAM = (0.7496839093500913, 0.07563243814219635)
-DEFAULT_PURE_DECODE_LAM = 0.12991492803915813
 
 # Standard HumanML3D 22-joint name map
 JOINT_NAMES = {
@@ -73,20 +73,129 @@ def world_joints(motion: np.ndarray) -> np.ndarray:
     return J.astype(np.float32)
 
 
+@torch.no_grad()
+def _plan_stage1_sim2(M, specs, guidance: float):
+    """Stage 1: Orthogonal SE(2) low-band spectral flow + one convex Sim(2) MAP solve."""
+    dev = M.device
+    lengths = [int(sp["length"]) for sp in specs]
+    texts = [sp["text"] for sp in specs]
+    sent = M.clip.encode(texts).float().to(dev)
+    tokens = M.clip.encode_tokens(texts).float().to(dev)
+    C = int(getattr(M.traj_model, "n_channels", 3))
+    n_max = int(getattr(M.traj_model, "n_max", traj_se2.N_MAX_SE2))
+    traj_noise, pose_noise = [], []
+    for sp, L in zip(specs, lengths):
+        sd = sp.get("seed", -1)
+        seeded = sd is not None and sd >= 0
+        g = torch.Generator().manual_seed(int(sd)) if seeded else None
+        pose_noise.append(M_._pose_noise(M, L, g))
+        g_t = torch.Generator().manual_seed(int(sd) + 7919) if seeded else None
+        traj_noise.append(torch.randn(n_max, C, generator=g_t))
+    plans = se2_projection.sample_trajectories_sim2(
+        M.traj_model, sent, tokens, lengths, specs,
+        guidance=float(guidance), steps=M_.LOW_TRAJ_STEPS,
+        noises=torch.stack(traj_noise), use_carve=True,
+    )
+    jobs = []
+    for sp, L, noise, plan in zip(specs, lengths, pose_noise, plans):
+        anchors = {int(f): (float(p[0]), float(p[1])) for f, p in (sp.get("pos_anchors") or {}).items()}
+        heights = {int(f): float(y) for f, y in (sp.get("pelvis_heights") or {}).items()}
+        facings = {int(f): float(h) for f, h in (sp.get("heading_anchors") or {}).items()}
+        phys = plan["traj_phys"]
+        path = M_.integrate_phys(phys)
+        joints = [(int(f), int(j), np.asarray(w, np.float64)) for f, j, w in (sp.get("joint_targets") or [])]
+        locals_ = [
+            (f, 0, M_._to_local(path, f, np.array([anchors[f][0], y, anchors[f][1]]))
+             if f in anchors else np.array([0.0, y, 0.0]))
+            for f, y in heights.items()
+        ]
+        locals_ += [(f, j, M_._to_local(path, f, w)) for f, j, w in joints]
+        carriers, have = set(), {(f, j) for f, j, _ in joints}
+        for (f, a), wpos in plan["carried_ankles"].items():
+            if (f, a) not in have:
+                locals_.append((int(f), int(a), M_._to_local(path, int(f), wpos)))
+                carriers.add((int(f), int(a)))
+        tc_dim = phys.shape[-1]
+        traj_hml = ((phys - M.mean[:tc_dim]) / M.std[:tc_dim]).astype(np.float32)
+        jobs.append(dict(
+            text=sp["text"],
+            length=L,
+            traj_phys=phys,
+            traj_x=path[0],
+            traj_z=path[1],
+            traj_hml=traj_hml,
+            locals=locals_,
+            carriers=carriers,
+            noise=noise,
+            anchors=anchors,
+            pelvis_heights=heights,
+            headings=facings,
+            world_joint_targets=joints,
+            contacts=[(int(f), int(j), np.asarray(w, np.float64), float(r[0]) if r else 0.0)
+                      for f, j, w, *r in (sp.get("contacts") or [])],
+        ))
+    return jobs
+
+
+def _close_stage3_fk(job: dict, motion: np.ndarray) -> np.ndarray:
+    """Stage 3: Pure multiplicative SO(3) FK contact closing (zero bone distortion)."""
+    m = np.asarray(motion, dtype=np.float64)
+    L = len(m)
+    anchors = job.get("anchors") or {}
+    heights = job.get("pelvis_heights") or {}
+    targets = [
+        (int(f), int(j), np.asarray(w, dtype=np.float64))
+        for f, j, w in (job.get("world_joint_targets") or [])
+        if 0 <= int(f) < L
+    ]
+    for f, y in sorted(heights.items()):
+        if 0 <= f < L:
+            if f in anchors and f > 0:
+                targets.append((f, 0, np.array([anchors[f][0], y, anchors[f][1]], dtype=np.float64)))
+            else:
+                targets.append((f, 0, np.array([np.nan, y, np.nan], dtype=np.float64)))
+    high = {int(f) for f, j, _ in targets if int(j) == 0}
+    for f, (x, z) in sorted(anchors.items()):
+        if f not in high and 0 < f < L:
+            targets.append((f, 0, np.array([x, np.nan, z], dtype=np.float64)))
+    contacts = [c for c in (job.get("contacts") or []) if 0 <= int(c[0]) < L]
+    if contacts:
+        held = {(int(c[0]), int(c[1])) for c in contacts}
+        targets = [t for t in targets if (int(t[0]), int(t[1])) not in held] + list(contacts)
+    if not targets:
+        return m.astype(np.float32)
+    out = fk_exact.edit_fk_exact(m, targets)
+    return (out if _be.sane(out) else m).astype(np.float32)
+
+
 class OrthoSE2Pipeline:
-    """Three-stage OrthoSE2 inference pipeline (Stage 1 Spectral Flow + Stage 2 Pose Diffusion + Stage 3 Edit)."""
+    """Three-stage OrthoSE2 inference pipeline:
+      Stage 1: Low-band SE(2) Spectral Flow + Convex Sim(2) MAP Adaptation
+      Stage 2: Orthogonal High-Band + 22-Joint Pose Diffusion with Gentle Carving
+      Stage 3: Pure Multiplicative SO(3) Forward-Kinematics Closing
+    """
 
     def __init__(
         self,
         M: types.SimpleNamespace,
         traj_guidance: float = 3.0,
         pose_guidance: float = 4.0,
-        ddim_steps: int = 50,
+        high_band_guidance: float = 2.0,
+        ddim_steps: int = 25,
+        carve_iters: int = 2,
+        carve_gamma: float = 0.50,
+        w_self: float = 4.0,
+        use_map_readout: bool = True,
     ):
         self.M = M
         self.traj_guidance = float(traj_guidance)
         self.pose_guidance = float(pose_guidance)
+        self.high_band_guidance = float(high_band_guidance)
         self.ddim_steps = int(ddim_steps)
+        self.carve_iters = int(carve_iters)
+        self.carve_gamma = float(carve_gamma)
+        self.w_self = float(w_self)
+        self.use_map_readout = bool(use_map_readout)
 
     @classmethod
     def from_checkpoints(
@@ -99,12 +208,15 @@ class OrthoSE2Pipeline:
         device: str = "cuda",
         traj_guidance: float = 3.0,
         pose_guidance: float = 4.0,
-        polyak_iters: int = 4,
-        ddim_steps: int = 50,
+        high_band_guidance: float = 2.0,
+        ddim_steps: int = 25,
+        carve_iters: int = 2,
+        carve_gamma: float = 0.50,
+        w_self: float = 4.0,
+        decode_lam: Optional[float] = DEFAULT_DECODE_LAM,
         root_lam: Optional[Tuple[float, float]] = DEFAULT_ROOT_LAM,
-        decode_lam: Optional[float] = DEFAULT_PURE_DECODE_LAM,
     ) -> "OrthoSE2Pipeline":
-        """Load the three frozen OrthoSE2 checkpoints and install the full Stage 1-3 stack."""
+        """Load the three frozen OrthoSE2 checkpoints (auto-detects Clean 22-joint vs legacy Stage 2)."""
         dev = torch.device(device)
         ck_t = torch.load(traj_ckpt, map_location="cpu", weights_only=False)
         ck_p = torch.load(pose_ckpt, map_location="cpu", weights_only=False)
@@ -129,46 +241,74 @@ class OrthoSE2Pipeline:
 
         a = ck_p["args"]
         M.lat = int(ck_p["vae_args"]["latent_dim"])
-        M.detail_scale = np.asarray(a["root_detail_scale"], np.float64) if a.get("root_detail") else None
-        M.offset_rms = np.asarray(a["root_offset_rms"], np.float64) if a.get("root_detail") else None
         M.latent_scale = float(a.get("latent_scale", 1.0) or 1.0)
-        tc_dim = int(a.get("traj_dim", 3))
-        M.pose_model = PoseHintDiffusion(
-            latent_dim=M.lat + (0 if M.detail_scale is None else len(M.detail_scale)),
-            traj_dim=tc_dim,
-            num_timesteps=a["num_timesteps"],
-            d_model=a["d_model"],
-            nhead=a["nhead"],
-            num_layers=a["num_layers"],
-            text_dim=512,
-            hint_inject=bool(a.get("hint_inject", False)),
-            patch=int(a.get("patch", 1) or 1),
-        )
-        M.pose_model.load_state_dict(ck_p["model_state_dict"], strict=True)
-        M.own_root = False
-        M.root_lam = None if root_lam is None else (float(root_lam[0]), float(root_lam[1]))
+        M.clean_ortho_22j = bool(a.get("clean_ortho_22j", False))
+
+        if M.clean_ortho_22j:
+            M.u_hi_scale = np.asarray(a["u_hi_scale"], dtype=np.float32)
+            M.p22_mean = np.asarray(a["p22_mean"], dtype=np.float32)
+            M.p22_std = np.asarray(a["p22_std"], dtype=np.float32)
+            M.pose_model = pose_clean.PoseCleanDiffusion(
+                latent_dim=M.lat + 3,
+                traj_dim=3,
+                hint_dim=pose_clean.HINT_DIM_22,
+                num_timesteps=int(a["num_timesteps"]),
+                d_model=int(a["d_model"]),
+                nhead=int(a["nhead"]),
+                num_layers=int(a["num_layers"]),
+                text_dim=512,
+            )
+            M.pose_model.load_state_dict(ck_p["model_state_dict"], strict=True)
+        else:
+            M.detail_scale = np.asarray(a["root_detail_scale"], np.float64) if a.get("root_detail") else None
+            M.offset_rms = np.asarray(a["root_offset_rms"], np.float64) if a.get("root_detail") else None
+            tc_dim = int(a.get("traj_dim", 3))
+            M.pose_model = PoseHintDiffusion(
+                latent_dim=M.lat + (0 if M.detail_scale is None else len(M.detail_scale)),
+                traj_dim=tc_dim,
+                num_timesteps=a["num_timesteps"],
+                d_model=a["d_model"],
+                nhead=a["nhead"],
+                num_layers=a["num_layers"],
+                text_dim=512,
+                hint_inject=bool(a.get("hint_inject", False)),
+                patch=int(a.get("patch", 1) or 1),
+            )
+            M.pose_model.load_state_dict(ck_p["model_state_dict"], strict=True)
+            M.own_root = False
+            M.root_lam = None if root_lam is None else (float(root_lam[0]), float(root_lam[1]))
+            pose_manifold.install_ortho_phase1(
+                M_,
+                use_sim2=True,
+                tan_cfg=False,
+                g_off=float(pose_guidance),
+                proj_iters=4,
+                proj_gamma=1.0,
+                use_contacts=True,
+                exact_polish=True,
+                gauge_fusion=True,
+                use_decode_fusion=(M.pure_decode_lam is not None),
+                use_root_fusion=(M.root_lam is not None),
+                use_bone_fix=True,
+                legacy_offset_proj=False,
+            )
 
         for mod in (M.traj_model, M.pose_model):
             mod.to(dev).eval()
             for p in mod.parameters():
                 p.requires_grad_(False)
 
-        pose_manifold.install_ortho_phase1(
-            M_,
-            use_sim2=True,
-            tan_cfg=False,
-            g_off=float(pose_guidance),
-            proj_iters=int(polyak_iters),
-            proj_gamma=1.0,
-            use_contacts=True,
-            exact_polish=True,
-            gauge_fusion=True,
-            use_decode_fusion=(M.pure_decode_lam is not None),
-            use_root_fusion=(M.root_lam is not None),
-            use_bone_fix=True,
-            legacy_offset_proj=False,
+        return cls(
+            M,
+            traj_guidance=traj_guidance,
+            pose_guidance=pose_guidance,
+            high_band_guidance=high_band_guidance,
+            ddim_steps=ddim_steps,
+            carve_iters=carve_iters,
+            carve_gamma=carve_gamma,
+            w_self=w_self,
+            use_map_readout=(M.pure_decode_lam is not None),
         )
-        return cls(M, traj_guidance=traj_guidance, pose_guidance=pose_guidance, ddim_steps=ddim_steps)
 
     @torch.no_grad()
     def generate_batch(self, specs: Sequence[dict], apply_stage3: bool = True) -> List[dict]:
@@ -181,7 +321,7 @@ class OrthoSE2Pipeline:
           - pos_anchors (dict[int, (x, z)]): optional floor waypoints in meters
           - headings (dict[int, float]): optional facing angles in radians
           - pelvis_heights (dict[int, float]): optional pelvis heights in meters
-          - joint_targets (list[(frame, joint_idx, [x, y, z])]): optional 3D joint targets
+          - joint_targets (list[(frame, joint_idx, [x, y, z])]): optional 3D targets for any of 22 joints
           - contacts (list[(frame, joint_idx, [x, y, z], reach)]): optional partial-axis/carried contacts
         """
         norm_specs = []
@@ -202,9 +342,28 @@ class OrthoSE2Pipeline:
                 )
             )
 
+        if self.M.clean_ortho_22j:
+            jobs = _plan_stage1_sim2(self.M, norm_specs, self.traj_guidance)
+            pre_motions = pose_clean.sample_pose_clean(
+                self.M,
+                jobs,
+                guidance=self.pose_guidance,
+                g_hi=self.high_band_guidance,
+                num_steps=self.ddim_steps,
+                carve_iters=self.carve_iters,
+                carve_gamma=self.carve_gamma,
+                w_self=self.w_self,
+                use_map_readout=self.use_map_readout,
+            )
+            results = []
+            for j, m_pre in zip(jobs, pre_motions):
+                m_pre = np.asarray(m_pre, dtype=np.float32)
+                m_post = _close_stage3_fk(j, m_pre) if apply_stage3 else m_pre.copy()
+                results.append(dict(pre=m_pre, post=m_post))
+            return results
+
         jobs = M_.plan_low(self.M, norm_specs, self.traj_guidance)
         pre_motions = M_.pose(self.M, jobs, self.pose_guidance, self.ddim_steps)
-
         results = []
         for j, m_pre in zip(jobs, pre_motions):
             m_pre = np.asarray(m_pre, dtype=np.float32)
