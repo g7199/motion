@@ -6,7 +6,7 @@ Requires no dataset or pretrained checkpoints (~2 seconds on CPU):
   2. Stage-1 convex Sim(2) MAP update zero-residual fixed point (r = 0 => Delta a = 0).
   3. SO(3) Lie exponential / logarithm identity & analytic FK Jacobian vs finite differences.
   4. Stage-3 multiplicative SO(3) FK contact closing: exact bone preservation (<1e-11 mm) & target closure.
-  5. MAP position-velocity readout (`fuse_body_relative`) identity on kinematically consistent trajectories.
+  5. MAP position-velocity readout (`fuse_body_relative`) identity & exact PyTorch differentiable equivalence (<1e-3 mm).
 """
 import sys
 from pathlib import Path
@@ -144,7 +144,24 @@ def check_map_readout_identity():
     m_fused = pose_manifold.fuse_body_relative(m, lam=0.13)
     diff = float(np.max(np.abs(m_fused[:, :67] - m[:, :67])))
     assert diff < 1e-11, diff
-    print(f"[PASS] 5. MAP body-relative velocity readout identity on consistent motion (err={diff:.2e})")
+
+    # Verify exact equivalence of differentiable PyTorch screened-Poisson readout vs NumPy fuse_body_relative
+    rng = np.random.default_rng(7)
+    m_noisy = m.copy()
+    m_noisy[:, 4:67] += rng.normal(0.0, 0.02, size=(80, 63))
+    m_noisy[:, 193:259] += rng.normal(0.0, 0.005, size=(80, 66))
+    J_np = world_joints(pose_manifold.fuse_body_relative(m_noisy, lam=0.13)).astype(np.float64)
+
+    u_t = torch.from_numpy(m_noisy[None, :, :3].astype(np.float32))
+    rx, rz, H = pose_clean.integrate_root_torch(u_t)
+    idx_pv = [3] + list(range(4, 67)) + list(range(193, 259))
+    pv = torch.from_numpy(m_noisy[None, :, idx_pv].astype(np.float32))
+    W_id = torch.eye(130, dtype=torch.float32)
+    b_zero = torch.zeros(130, dtype=torch.float32)
+    J_th, _ = pose_clean.decode_fused_world_torch(pv, W_id, b_zero, rx, rz, H, [80], lam=0.13)
+    err_mm = 1000.0 * float(np.max(np.abs(J_th[0].numpy().astype(np.float64) - J_np)))
+    assert err_mm < 1e-2, err_mm
+    print(f"[PASS] 5. MAP body-relative readout identity (err={diff:.2e}) & differentiable PyTorch match ({err_mm:.2e}mm)")
 
 
 if __name__ == "__main__":

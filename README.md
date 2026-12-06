@@ -15,7 +15,7 @@ Each stage owns a clean, non-overlapping piece of the motion:
 2. **Stage 2 — Orthogonal High-Band Velocity & Full 22-Joint Pose Diffusion** (`orthose2/pose_clean.py`)
    - Jointly generates body pose latents $z_{\text{pose}}$ (in a frozen pure-pose Transformer VAE, $d=12$) and high-band root velocity $u_{\text{high}} \in \mathrm{span}(\Phi_{\text{hi}})$ so that $u = u_{\text{low}} + u_{\text{high}}$ has **exact zero low-band overlap** ($\langle u_{\text{low}}, u_{\text{high}} \rangle = 0$).
    - Accepts unified sparse conditioning over all 22 joints and partial axes `(T, 22, 6)`.
-   - Uses gentle per-step carving during 25-step DDIM (strict $\Pi_{\text{hi}}$ projection on $u_{\text{high}}$, two damped $\gamma=0.5$ latent steps for active targets and body-segment clearance) and a one-line MAP position-velocity readout.
+   - Uses progressive SNR-scheduled L-BFGS carving during 25-step DDIM directly through the exact differentiable screened-Poisson readout ($\lambda=0.13$) over $[z_{\text{pose}}, \Pi_{\text{hi}} u_{\text{high}}]$ ($\gamma_t = \sqrt{\bar{\alpha}_t}$, $k_t = \lceil K\bar{\alpha}_t \rceil$ with $K=8$, $m=5$) for active targets, floor anchors, and body-segment clearance.
 
 3. **Stage 3 — Pure Multiplicative $\mathrm{SO}(3)$ Forward-Kinematics Closing** (`orthose2/fk_exact.py`)
    - Closes remaining centimeter-level contact residuals using root translation plus 17 interior joint rotations in $\mathrm{SO}(3)$ with subtree-inertia weights and Levenberg--Marquardt backtracking.

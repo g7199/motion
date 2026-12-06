@@ -171,7 +171,7 @@ def _close_stage3_fk(job: dict, motion: np.ndarray) -> np.ndarray:
 class OrthoSE2Pipeline:
     """Three-stage OrthoSE2 inference pipeline:
       Stage 1: Low-band SE(2) Spectral Flow + Convex Sim(2) MAP Adaptation
-      Stage 2: Orthogonal High-Band + 22-Joint Pose Diffusion with Gentle Carving
+      Stage 2: Orthogonal High-Band + 22-Joint Pose Diffusion with Progressive SNR L-BFGS Carving
       Stage 3: Pure Multiplicative SO(3) Forward-Kinematics Closing
     """
 
@@ -182,8 +182,8 @@ class OrthoSE2Pipeline:
         pose_guidance: float = 4.0,
         high_band_guidance: float = 2.0,
         ddim_steps: int = 25,
-        carve_iters: int = 2,
-        carve_gamma: float = 0.50,
+        carve_iters: int = 8,
+        carve_gamma: float = 1.0,
         w_self: float = 4.0,
         use_map_readout: bool = True,
     ):
@@ -210,8 +210,8 @@ class OrthoSE2Pipeline:
         pose_guidance: float = 4.0,
         high_band_guidance: float = 2.0,
         ddim_steps: int = 25,
-        carve_iters: int = 2,
-        carve_gamma: float = 0.50,
+        carve_iters: int = 8,
+        carve_gamma: float = 1.0,
         w_self: float = 4.0,
         decode_lam: Optional[float] = DEFAULT_DECODE_LAM,
         root_lam: Optional[Tuple[float, float]] = DEFAULT_ROOT_LAM,
