@@ -70,7 +70,7 @@ def get_fuse_mats(L: int, lam: float, device: torch.device):
     return val
 
 
-def decode_fused_world_torch(h, W_pv, b_pv, rx_all, rz_all, H_all, gen, lam=0.13):
+def decode_fused_world_torch(h, W_pv, b_pv, rx_all, rz_all, H_all, gen, lam=0.13, fuse_mats_b=None):
     """Exact differentiable PyTorch equivalent of `world_joints(fuse_body_relative(decode(z), lam))`.
 
     Returns world joint positions `J_world` (B, T, 22, 3) and root-local `q_all` (B, T, 22, 3).
@@ -118,17 +118,24 @@ def decode_fused_world_torch(h, W_pv, b_pv, rx_all, rz_all, H_all, gen, lam=0.13
         j0 = torch.stack([P[:, :, 0, 0], X[:, :, 0, 1], P[:, :, 0, 2]], dim=-1).unsqueeze(2)
         J_world = torch.cat([j0, X[:, :, 1:]], dim=2)
     else:
-        J_list = []
-        for b in range(B):
-            L = int(gen[b])
-            lamF, FDt = get_fuse_mats(L, lam, h.device)
-            X_b = (lamF @ P[b, :L].reshape(L, 66) + FDt @ V_use[b, :L - 1].reshape(L - 1, 66)).reshape(L, 22, 3)
-            j0 = torch.stack([P[b, :L, 0, 0], X_b[:, 0, 1], P[b, :L, 0, 2]], dim=-1).unsqueeze(1)
-            J_b = torch.cat([j0, X_b[:, 1:]], dim=1)
-            if L < T:
-                J_b = F.pad(J_b, (0, 0, 0, 0, 0, T - L))
-            J_list.append(J_b)
-        J_world = torch.stack(J_list, dim=0)
+        if fuse_mats_b is None:
+            lamF_b = torch.zeros(B, T, T, device=h.device, dtype=torch.float32)
+            FDt_b = torch.zeros(B, T, max(T - 1, 1), device=h.device, dtype=torch.float32)
+            vmask = torch.zeros(B, T, 1, 1, device=h.device, dtype=torch.float32)
+            for b, L_ in enumerate(gen):
+                L = int(L_)
+                lf, fd = get_fuse_mats(L, lam, h.device)
+                lamF_b[b, :L, :L] = lf
+                FDt_b[b, :L, :L - 1] = fd
+                vmask[b, :L] = 1.0
+        else:
+            lamF_b, FDt_b, vmask = fuse_mats_b
+        X = (
+            torch.bmm(lamF_b, P.reshape(B, T, 66))
+            + torch.bmm(FDt_b, V_use.reshape(B, T - 1, 66))
+        ).reshape(B, T, 22, 3)
+        j0 = torch.stack([P[:, :, 0, 0], X[:, :, 0, 1], P[:, :, 0, 2]], dim=-1).unsqueeze(2)
+        J_world = torch.cat([j0, X[:, :, 1:]], dim=2) * vmask
 
     dx = J_world[..., 0] - rx_all.unsqueeze(-1)
     dz = J_world[..., 2] - rz_all.unsqueeze(-1)
@@ -483,13 +490,22 @@ def sample_pose_clean(
             pw = torch.tensor([[r[2], r[3]] for r in pel_xz_rows], device=dev, dtype=torch.float32)
 
     Pi_hi_by_L = {L: dct_split_basis(L, dev, dtype=torch.float32)[3] for L in set(gen)}
+    Pi_hi_b = torch.zeros(B, T, T, device=dev, dtype=torch.float32)
+    for b, L in enumerate(gen):
+        Pi_hi_b[b, :L, :L] = Pi_hi_by_L[L]
+
+    fuse_mats_b = None
+    if do_carve and fuse_lam is not None and not all(int(L) == T for L in gen):
+        lamF_b = torch.zeros(B, T, T, device=dev, dtype=torch.float32)
+        FDt_b = torch.zeros(B, T, max(T - 1, 1), device=dev, dtype=torch.float32)
+        for b, L in enumerate(gen):
+            lf, fd = get_fuse_mats(L, fuse_lam, dev)
+            lamF_b[b, :L, :L] = lf
+            FDt_b[b, :L, :L - 1] = fd
+        fuse_mats_b = (lamF_b, FDt_b, valid[:, :, None, None])
 
     def proj_hi(zh):
-        out = torch.zeros_like(zh)
-        for b in range(B):
-            L = gen[b]
-            out[b, :L] = Pi_hi_by_L[L] @ zh[b, :L]
-        return out
+        return torch.bmm(Pi_hi_b, zh)
 
     def carve_step(z0, n_it: int, gamma_val: float):
         # 1. Exact orthogonal high-band subspace projection Pi_hi(u_high) (0.000000% low-band leak)
@@ -507,7 +523,7 @@ def sample_pose_clean(
                 u_tot = u_lo_phys + zh / hi_scale
                 rx_all, rz_all, H_all = integrate_root_torch(u_tot)
                 h = vae.decoder(vae.dec_z_proj(zl / ls) + cond_h, src_key_padding_mask=pad)
-                J_world, q_all = decode_fused_world_torch(h, W_pv, b_pv, rx_all, rz_all, H_all, gen, lam=fuse_lam)
+                J_world, q_all = decode_fused_world_torch(h, W_pv, b_pv, rx_all, rz_all, H_all, gen, lam=fuse_lam, fuse_mats_b=fuse_mats_b)
 
                 f = torch.zeros(B, device=dev, dtype=torch.float32)
                 if has_contacts:

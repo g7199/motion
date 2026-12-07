@@ -1,13 +1,16 @@
-"""Exact Multiplicative SO(3) Lie-Algebra Joint-Rotation (FK) Stage-3 Closing.
+"""Exact Multiplicative SO(3) FK Stage-3 Closing via Gauss's Principle of Least Constraint.
 
-Zero ad-hoc heuristics, zero W_BONE, zero restore_bone_lengths:
+Zero ad-hoc heuristics, zero per-joint inertia weights, zero W_BONE, zero bone-length rescaling:
   - State per active frame: root translation dr_t in R^3 + 17 interior joint rotations G_{t,j} in SO(3)
     (54 DOFs/frame < 66 Euclidean DOFs/frame).
   - Exact FK: p_{t,c} = p_{t,p(c)} + G^world_{t,p(c)} e^{(0)}_{t,c} => bone lengths exact to ~1e-15.
   - Exact multiplicative update: G_{t,j} <- G_{t,j} exp([s * dw_{t,j}]_x) with exact analytic
     Jacobian dp/d(dw_a) = -[p - P_a]_x G^world_a valid at all angles.
-  - Pure kinematic-tree inertia weighting: sqrt(|subtree(j)|) derived solely from PARENTS.
-  - Levenberg-Marquardt damping with uniform step scaling & monotone backtracking line search.
+  - Gauss's Principle of Least Constraint: minimize the squared Euclidean acceleration
+    deviation summed over all 22 body joints, sum_{j=0}^{21} ||D^2 (FK_j(q) - p_j^{(0)})||_2^2,
+    so the exact coupled multibody mass matrix M(q) = sum_j J_j(q)^T J_j(q) emerges automatically
+    in the Gauss-Newton Hessian without hand-tuned per-joint weights or meters/radians mixing.
+  - Minimal uniform geodesic tie-breaker w_reg^2 ||q||_2^2 + Levenberg-Marquardt backtracking.
 """
 import numpy as np
 import scipy.sparse as sp
@@ -40,12 +43,6 @@ for _j in range(22):
         b = 3 + 3 * ROT_IDX[a]
         cols.extend([b, b + 1, b + 2])
     JOINT_LCOLS.append(np.array(cols, dtype=np.int32))
-
-# Pure graph-topology rotational inertia weight: sqrt(|subtree(j)|) normalized to unit mean on rot DOFs
-_SUB_SZ = np.array([sum(1 for j in range(22) if rj in ANCESTORS[j]) for rj in ROT_JOINTS], dtype=np.float64)
-_SUB_SQRT = np.sqrt(_SUB_SZ)
-_SUB_SQRT = _SUB_SQRT / float(np.mean(_SUB_SQRT))
-INERTIA_VEC = np.concatenate([np.ones(3, dtype=np.float64), np.repeat(_SUB_SQRT, 3)])  # (54,)
 
 
 def _skew(v):
@@ -113,9 +110,11 @@ def _fk_jacobian_batch(P, G_w, fi_arr, p_tgt_arr, j_leaf):
 
 def _solve_fk_exact_core(
     J, targets, holds, gauge=0, rounds=20, tol=1e-4,
-    w_time_r=1.0, w_time_w=0.6, w_reg_r=1e-2, w_reg_w=0.05, w_hard=200.0,
-    w_hold_ratio=0.35, inertia_weight=True,
+    w_kin=0.5, w_reg=0.05, w_hard=200.0, w_hold_ratio=0.35,
+    w_reg_w=None,
 ):
+    if w_reg_w is not None:
+        w_reg = float(w_reg_w)
     T = len(J)
     frames = {f for f, *_ in targets}
     if not frames:
@@ -134,40 +133,37 @@ def _solve_fk_exact_core(
     for c in range(1, 22):
         e0[:, c] = J_A[:, c] - J_A[:, PARENTS[c]]
 
-    iw = INERTIA_VEC if inertia_weight else np.ones(DOF, dtype=np.float64)
-
-    R_f, C_f, V_f, r0_f = [], [], [], 0
-
-    def add_fixed(cols, vals, w):
-        nonlocal r0_f
-        m, k = cols.shape
-        R_f.append(np.repeat(np.arange(m, dtype=np.int32), k) + r0_f)
-        C_f.append(cols.ravel().astype(np.int32))
-        V_f.append((vals * w).ravel())
-        r0_f += m
-
+    # Temporal 2nd-difference operator D^2 on active frames (outside A has dP = 0)
     ts = np.arange(1, T - 1)
     ts = ts[act[ts - 1] | act[ts] | act[ts + 1]]
-    if len(ts):
+    if len(ts) and w_kin > 0.0:
         tri = np.stack([ts - 1, ts, ts + 1], 1)
         ok = act[tri]
         p_tri = np.where(ok, pos[tri], 0)
         coef = np.where(ok, np.array([[1.0, -2.0, 1.0]]), 0.0)
-        ch_arr = np.arange(DOF, dtype=np.int32)
-        w_ch = np.where(ch_arr < 3, w_time_r, w_time_w) * iw
-        cols_t = (p_tri[:, None, :] * DOF + ch_arr[None, :, None]).reshape(-1, 3)
-        vals_t = (coef[:, None, :] * w_ch[None, :, None]).reshape(-1, 3)
-        add_fixed(cols_t, vals_t, 1.0)
+        m_ok = ok.ravel()
+        nT_k = len(ts)
+        D2_mat = sp.csr_matrix(
+            (coef.ravel()[m_ok],
+             (np.repeat(np.arange(nT_k, dtype=np.int32), 3)[m_ok], p_tri.ravel()[m_ok])),
+            shape=(nT_k, nA),
+        )
+        D2_66 = sp.kron(D2_mat, sp.eye(66, format="csr"), format="csr")
+    else:
+        D2_mat = None
+        D2_66 = None
 
-    reg_w = np.array([w_reg_r] * 3 + [w_reg_w] * (DOF - 3), dtype=np.float64) * iw
-    R_f.append(np.arange(n, dtype=np.int32) + r0_f)
-    C_f.append(np.arange(n, dtype=np.int32))
-    V_f.append(np.tile(reg_w, nA))
-    r0_f += n
-
+    # Fixed uniform geodesic tie-breaker w_reg * q + gauge pin at frame `gauge`
+    R_f = [np.arange(n, dtype=np.int32)]
+    C_f = [np.arange(n, dtype=np.int32)]
+    V_f = [np.full(n, float(w_reg), dtype=np.float64)]
+    r0_f = n
     if 0 <= gauge < T and act[gauge]:
         g0 = pos[gauge] * DOF
-        add_fixed(np.array([[g0], [g0 + 2]], dtype=np.int32), np.ones((2, 1)), w_hard)
+        R_f.append(np.array([r0_f, r0_f + 1], dtype=np.int32))
+        C_f.append(np.array([g0, g0 + 2], dtype=np.int32))
+        V_f.append(np.array([float(w_hard), float(w_hard)], dtype=np.float64))
+        r0_f += 2
 
     M_fix = sp.csr_matrix((np.concatenate(V_f), (np.concatenate(R_f), np.concatenate(C_f))), shape=(r0_f, n))
     H_fix = (M_fix.T @ M_fix).tocsc()
@@ -192,6 +188,7 @@ def _solve_fk_exact_core(
     G_loc = np.broadcast_to(np.eye(3, dtype=np.float64), (nA, N_ROT, 3, 3)).copy()
     I_n = sp.eye(n, format="csc")
     w_hold = float(w_hard) * float(w_hold_ratio)
+    all_fi = np.arange(nA, dtype=np.int32)
 
     def eval_cost(dr_, G_):
         P_, _ = fk_forward(J_A, e0, dr_, G_)
@@ -199,6 +196,9 @@ def _solve_fk_exact_core(
         q_ = np.concatenate([dr_, om_], axis=1).ravel()
         mf = M_fix @ q_
         cost = float(np.dot(mf, mf))
+        if D2_mat is not None:
+            D2dP = D2_mat @ (P_ - J_A).reshape(nA, 66)
+            cost += (w_kin * w_kin) * float(np.sum(D2dP * D2dP))
         max_e = 0.0
         w2 = w_hard * w_hard
         wh2 = w_hold * w_hold
@@ -273,9 +273,27 @@ def _solve_fk_exact_core(
 
         if r_cnt == 0:
             break
+
         M_c = sp.csr_matrix((np.concatenate(c_vals), (np.concatenate(c_rows), np.concatenate(c_cols))), shape=(r_cnt, n))
         H_base = H_fix + (M_c.T @ M_c).tocsc()
         grad_rhs = -(H_fix @ q_flat) + M_c.T @ np.concatenate(c_rhs)
+
+        # Gauss's Principle of Least Constraint: exact multibody acceleration operator (D^2 kron I_66) J_all
+        if D2_66 is not None:
+            j_r, j_c, j_v = [], [], []
+            for j in range(22):
+                lcols, Jb = _fk_jacobian_batch(P, G_w, all_fi, P[:, j], j)
+                width = len(lcols)
+                gcols = all_fi[:, None] * DOF + lcols[None, :]
+                rows_j = (all_fi[:, None] * 66 + (3 * j + np.arange(3))[None, :]).reshape(-1)
+                j_r.append(np.repeat(rows_j, width))
+                j_c.append(np.broadcast_to(gcols[:, None, :], (nA, 3, width)).reshape(-1))
+                j_v.append(Jb.reshape(-1))
+            J_all = sp.csr_matrix((np.concatenate(j_v), (np.concatenate(j_r), np.concatenate(j_c))), shape=(nA * 66, n))
+            K_mat = (D2_66 @ J_all) * w_kin
+            dP_flat = (P - J_A).reshape(-1)
+            H_base = H_base + (K_mat.T @ K_mat).tocsc()
+            grad_rhs = grad_rhs + K_mat.T @ (-(D2_66 @ dP_flat) * w_kin)
 
         accepted = False
         for _lm in range(5):
@@ -311,7 +329,7 @@ def _solve_fk_exact_core(
 
 
 def solve_fk_exact(J, targets, holds, **kwargs):
-    """Crop-invariant exact SO(3) FK Stage-3 closing."""
+    """Crop-invariant exact SO(3) FK Stage-3 closing via Gauss's Principle."""
     T = len(J)
     fr = [int(f) for f, *_ in targets if 0 <= int(f) < T]
     if not fr:
@@ -329,7 +347,7 @@ def solve_fk_exact(J, targets, holds, **kwargs):
 
 
 def edit_fk_exact(motion, targets, **kwargs):
-    """Apply exact multiplicative SO(3) FK closing to (T, 263) HumanML3D motion."""
+    """Apply exact multiplicative SO(3) FK closing (Gauss's Principle) to (T, 263) HumanML3D motion."""
     m = np.asarray(motion, dtype=np.float64)
     T = len(m)
     J, (heading, rx, rz) = _ee.feats_to_joints(m)

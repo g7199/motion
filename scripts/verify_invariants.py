@@ -134,9 +134,13 @@ def check_stage3_fk_exact():
     tgt_err_mm = 1000.0 * float(np.linalg.norm(J1[40, 21] - tgt_pos))
     bones1 = np.array([[np.linalg.norm(J1[t, j] - J1[t, int(_be.PARENTS[j])]) for j in range(1, 22)] for t in range(80)])
     rt_bone_err_mm = 1000.0 * float(np.max(np.abs(bones1 - bones0)))
+    # Also check exact zero-residual fixed point (already-met target leaves motion unchanged)
+    J_fp = fk_exact.solve_fk_exact(J0, [(40, 21, J0[40, 21].copy(), 0.0)], _be.planted(J0, {(40, 21)}))
+    fp_err_mm = 1000.0 * float(np.max(np.abs(J_fp - J0)))
+    assert fp_err_mm < 1e-11, fp_err_mm
     assert tgt_err_mm < 0.1 and fk_bone_err_mm < 1e-11 and rt_bone_err_mm < 1e-2, (tgt_err_mm, fk_bone_err_mm, rt_bone_err_mm)
-    print(f"[PASS] 4. Stage-3 multiplicative SO(3) FK closing (target={tgt_err_mm:.4f}mm, "
-          f"FK bone err={fk_bone_err_mm:.2e}mm, f32 round-trip={rt_bone_err_mm:.2e}mm)")
+    print(f"[PASS] 4. Stage-3 Gauss-Principle SO(3) FK closing (target={tgt_err_mm:.4f}mm, "
+          f"FK bone err={fk_bone_err_mm:.2e}mm, f32 round-trip={rt_bone_err_mm:.2e}mm, fixed-pt={fp_err_mm:.2e}mm)")
 
 
 def check_map_readout_identity():

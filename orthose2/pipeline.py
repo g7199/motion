@@ -138,7 +138,7 @@ def _plan_stage1_sim2(M, specs, guidance: float):
 
 
 def _close_stage3_fk(job: dict, motion: np.ndarray) -> np.ndarray:
-    """Stage 3: Pure multiplicative SO(3) FK contact closing (zero bone distortion)."""
+    """Stage 3: Gauss-Principle pure multiplicative SO(3) FK contact closing (zero bone distortion)."""
     m = np.asarray(motion, dtype=np.float64)
     L = len(m)
     anchors = job.get("anchors") or {}
@@ -172,7 +172,7 @@ class OrthoSE2Pipeline:
     """Three-stage OrthoSE2 inference pipeline:
       Stage 1: Low-band SE(2) Spectral Flow + Convex Sim(2) MAP Adaptation
       Stage 2: Orthogonal High-Band + 22-Joint Pose Diffusion with Progressive SNR L-BFGS Carving
-      Stage 3: Pure Multiplicative SO(3) Forward-Kinematics Closing
+      Stage 3: Gauss-Principle Pure Multiplicative SO(3) Forward-Kinematics Closing
     """
 
     def __init__(

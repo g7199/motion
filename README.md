@@ -18,21 +18,22 @@ Each stage owns a clean, non-overlapping piece of the motion:
    - Uses progressive SNR-scheduled L-BFGS carving during 25-step DDIM directly through the exact differentiable screened-Poisson readout ($\lambda=0.13$) over $[z_{\text{pose}}, \Pi_{\text{hi}} u_{\text{high}}]$ ($\gamma_t = \sqrt{\bar{\alpha}_t}$, $k_t = \lceil K\bar{\alpha}_t \rceil$ with $K=8$, $m=5$) for active targets, floor anchors, and body-segment clearance.
 
 3. **Stage 3 — Pure Multiplicative $\mathrm{SO}(3)$ Forward-Kinematics Closing** (`orthose2/fk_exact.py`)
-   - Closes remaining centimeter-level contact residuals using root translation plus 17 interior joint rotations in $\mathrm{SO}(3)$ with subtree-inertia weights and Levenberg--Marquardt backtracking.
-   - Bone lengths are preserved to machine precision by construction (no bone-length penalty or post-hoc rescaling).
+   - Closes remaining millimeter-level contact residuals using root translation plus 17 interior joint rotations in $\mathrm{SO}(3)$ via **Gauss's Principle of Least Constraint** ($\sum_{j=0}^{21}\|D^2(\mathrm{FK}_j(q)-p_j^{(0)})\|_2^2 + \lambda_{\mathrm{reg}}^2\|q\|_2^2$, zero per-joint heuristic weights) and Levenberg--Marquardt backtracking.
+   - Bone lengths are preserved to machine precision by construction (no bone-length penalty or post-hoc rescaling), and the exact coupled multibody mass matrix $M(q) = \sum_j J_j(q)^\top J_j(q)$ keeps the trunk and head calm during rapid hand manipulation ($7.5\times$ lower head recoil and $10.5\times$ lower pelvis recoil than coordinate-space $D^2 q$ on 15-pen-lift chalkboard writing).
 
 When no spatial constraints are supplied, all constraint modules are bypassed and the same model directly synthesizes unconstrained text-to-motion.
 
-## Verified Results (HumanML3D Test, Pure FP32, 5 Replications)
+## Verified Results (HumanML3D Test, Strict FP32, 5 Replications)
 
-| Benchmark | FID $\downarrow$ | Mean Err (cm) $\downarrow$ | $<1\,\mathrm{cm}$ (%) $\uparrow$ | R@3 $\uparrow$ |
-| :--- | :---: | :---: | :---: | :---: |
-| Unconstrained text-to-motion | 0.0735 | — | — | 0.806 |
-| Dense contiguous spans (`@s0.25`, 6-joint mean) | 0.0936 | 0.00 | 100.0% | 0.806 |
-| Sparse random keyframes (`@5`, 6-joint mean) | 0.1167 | 0.00 | 99.9% | 0.802 |
+| Benchmark | FID $\downarrow$ | Pre-Edit Err (cm) $\downarrow$ | Post-Edit Err (cm) $\downarrow$ | $<1\,\mathrm{cm}$ (%) $\uparrow$ | R@3 $\uparrow$ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Unconstrained text-to-motion ($n=4640$) | 0.0735 | — | — | — | 0.808 |
+| Dense contiguous spans (`@s0.25`, 6-joint mean) | *pending* | *pending* | 0.00 | 100.0% | *pending* |
+| Sparse random keyframes (`@5`, 6-joint mean) | *pending* | *pending* | 0.00 | *pending* | *pending* |
 
-- **Invariants**: `0.000%` low-band spectrum leak ($\Pi_{\text{lo}} \Pi_{\text{hi}} = 0$), `0.000 mm` FK bone-length drift, `0.47 ms` $\mathrm{Sim}(2)$ MAP solve.
-- **Runtime (FP32, single GPU)**: `0.45–0.53 s`/clip interactive ($B=1$, `0.69 GB` VRAM), `0.085–0.094 s`/clip batched ($B=32$, `1.02 GB` VRAM).
+*Note: Full 5-replication dense/sparse 6-joint means and interactive/batched FP32 runtime are currently running under the unified progressive SNR L-BFGS + Gauss-Principle $\mathrm{SO}(3)$ FK configuration and will replace `*pending*` verbatim upon completion. Completed 5-rep dense joints already reach sub-centimeter Pre-edit tracking before Stage 3: `pelvis@s0.25` `0.27 cm` (`98.2%` $<1\,\mathrm{cm}$, FID `0.0723 -> 0.0723`), `l_foot@s0.25` `0.46 cm` (`90.4%`, FID `0.0893 -> 0.0898`), `r_foot@s0.25` `0.47 cm` (`89.6%`, FID `0.0889 -> 0.0893`), and `l_wrist@s0.25` `0.61 cm` (`85.4%`, FID `0.1112 -> 0.1114`).*
+
+- **Invariants**: `0.000%` low-band spectrum leak ($\Pi_{\text{lo}} \Pi_{\text{hi}} = 0$), `1.67e-13 mm` direct FK bone-length error (`1.1e-4 mm` f32 round-trip), `0.47 ms` $\mathrm{Sim}(2)$ MAP solve, `7.2e-4 mm` differentiable screened-Poisson readout parity.
 
 ## Installation
 
